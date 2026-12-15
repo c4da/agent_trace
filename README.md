@@ -2,7 +2,7 @@
 
 A small Rust reverse proxy for AI agent setups. It sits between your agents or editors and your models: local ones (Ollama, or a worker on your LAN) and, optionally, Anthropic, Gemini and GitHub Copilot. It does three things:
 
-1. **OpenAI-compatible proxy** (`/v1/chat/completions`, `/v1/models`). Every message is scrubbed for secrets (API keys, tokens, PEM keys, passwords in URLs) before the request is forwarded and before anything is logged. Requests are routed to the local Ollama or a configured worker node by model name.
+1. **OpenAI-compatible proxy** (`/v1/chat/completions`, `/v1/models`). Every message, tool call and tool result is scrubbed for secrets (about 35 provider key formats, JWTs, bearer tokens, PEM keys, `PASSWORD=`-style assignments, passwords in URLs) before the request is forwarded and before anything is logged. Requests are routed to the local Ollama or a configured worker node by model name.
 2. **Signed, hash-chained ledger.** Every proxied request and reported event is appended to a SQLite ledger. Each entry is chained with SHA-256 and signed with an Ed25519 node key, so tampering is detectable (`GET /api/v1/ledger/verify`).
 3. **MCP server** (`agent_trace_mcp`, 17 tools) so agents can record decisions, delegate prompts to cluster models, query telemetry, and verify the ledger.
 
@@ -51,7 +51,7 @@ Gemini works with any client whose API base URL can be changed. Copilot works wi
 
 Notes:
 - When `AGENTTRACE_TOKEN` is set, send it as `x-agenttrace-token`. The client's `x-api-key` / `Authorization` header then carries the provider key, which is forwarded. Any credential header equal to the gateway token is dropped.
-- Signed thinking blocks (Anthropic) and thought-signed parts (Gemini) are never modified, so redaction doesn't break multi-turn reasoning.
+- Signed thinking blocks (Anthropic) and thought-signed parts (Gemini) are never modified, so redaction doesn't break multi-turn reasoning. For Gemini this includes a signed function call's arguments.
 - Gemini API keys passed as `?key=` are forwarded but never logged.
 - Upstreams can be changed with `ANTHROPIC_UPSTREAM_URL`, `GEMINI_UPSTREAM_URL` and `COPILOT_UPSTREAM_URL`. These are operator settings and are never taken from a request.
 

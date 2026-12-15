@@ -8,6 +8,8 @@
 - `WORKER_UPSTREAMS` can be set in `.secrets/agenttrace.env`.
 
 ### Fixed
+- Secrets in tool calls were forwarded unredacted: Anthropic `tool_use` input, OpenAI `tool_calls` / `function_call` arguments, Responses `function_call`, `custom_tool_call` and `local_shell_call` items, and Gemini `functionCall` / `functionResponse` parts. A secret in an agent's shell command was resent with the history on every turn. Text documents in Anthropic requests are now scrubbed too.
+- The secret scanner now recognises about 35 token formats (it had 7), including GitHub `gho_`/`ghs_`/`ghu_`/`ghr_`, OpenAI service-account and admin keys, AWS `ASIA` keys, Slack user tokens and webhooks, GitLab, Hugging Face, Stripe, npm, PyPI, Groq, xAI, JWTs, bearer tokens and Azure account keys. Credential assignments are detected by name (`DB_PASSWORD=`, `"api_key": "..."`, `?access_token=`) rather than a fixed list of seven variables, with filters for code and placeholders. Every PEM block is redacted, not only the first of each kind.
 - The gateway token was forwarded to the model upstream when a client authenticated with `Authorization: Bearer <AGENTTRACE_TOKEN>`. Credential headers equal to the gateway token are now never forwarded.
 - Streamed replies are now logged with their (redacted) text and token usage. Local streams request usage via `stream_options.include_usage` unless the client set `stream_options`.
 - Request bodies up to 64 MB are accepted on LLM routes (was 2 MB).

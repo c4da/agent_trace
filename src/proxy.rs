@@ -74,9 +74,32 @@ pub fn scrub_chat_request(req: &mut Value) -> ScrubResult {
                 _ => {}
             }
         }
+        // Tool calls the model made earlier: arguments are a JSON-encoded string,
+        // resent with the history on every turn.
+        for msg in messages.iter_mut() {
+            for call in msg.get_mut("tool_calls").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(Value::String(args)) = call.pointer_mut("/function/arguments") {
+                    dlp::scrub_in_place(args, &mut findings);
+                }
+            }
+            if let Some(Value::String(args)) = msg.pointer_mut("/function_call/arguments") {
+                dlp::scrub_in_place(args, &mut findings);
+            }
+        }
     }
 
     ScrubResult { findings, last_prompt }
+}
+
+/// Scrubs every string value in a JSON tree (object keys are left alone).
+/// Used for structured tool-call arguments and tool results.
+pub(crate) fn scrub_json_strings(value: &mut Value, findings: &mut Vec<GuardFinding>) {
+    match value {
+        Value::String(s) => dlp::scrub_in_place(s, findings),
+        Value::Array(items) => items.iter_mut().for_each(|v| scrub_json_strings(v, findings)),
+        Value::Object(map) => map.values_mut().for_each(|v| scrub_json_strings(v, findings)),
+        _ => {}
+    }
 }
 
 pub(crate) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -391,6 +414,25 @@ mod tests {
         assert!(!out.contains("hunter2"));
         assert_eq!(res.findings.len(), 2);
         assert_eq!(res.last_prompt, "hello");
+    }
+
+    #[test]
+    fn scrubs_tool_call_arguments() {
+        let mut req = serde_json::json!({
+            "model": "auto",
+            "messages": [
+                { "role": "assistant", "content": null, "tool_calls": [
+                    { "id": "c1", "type": "function", "function": { "name": "sh", "arguments": "{\"cmd\":\"export AWS=AKIAIOSFODNN7EXAMPLE\"}" } }
+                ]},
+                { "role": "assistant", "function_call": { "name": "sh", "arguments": "{\"k\":\"AKIAIOSFODNN7EXAMPLE\"}" } },
+                { "role": "tool", "tool_call_id": "c1", "content": "ok" }
+            ]
+        });
+        let res = scrub_chat_request(&mut req);
+        assert_eq!(res.findings.len(), 2);
+        assert!(!req.to_string().contains("AKIAIOSFODNN7EXAMPLE"));
+        let args: Value = serde_json::from_str(req["messages"][0]["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert!(args["cmd"].as_str().unwrap().starts_with("export AWS=[REDACTED"));
     }
 
     fn security(token: Option<&str>, worker_key: Option<&str>) -> ClusterSecurityConfig {

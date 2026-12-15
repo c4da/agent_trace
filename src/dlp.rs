@@ -3,7 +3,9 @@
 //! Applied by the proxy to every message before it is forwarded upstream and
 //! before anything is written to the ledger.
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 /// Category of a DLP / guard finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +46,8 @@ impl DlpMode {
     }
 }
 
-/// Scans text for leaked API keys, cloud tokens, PEM private keys, credential
+/// Scans text for leaked API keys and tokens (about 35 provider formats, JWTs,
+/// bearer tokens), PEM private keys, credential
 /// assignments and passwords embedded in URLs. Returns `(findings, redacted_text)`.
 pub fn scan_and_redact_secrets(input: &str) -> (Vec<GuardFinding>, String) {
     let mut findings = Vec::new();
@@ -56,9 +59,13 @@ pub fn scan_and_redact_secrets(input: &str) -> (Vec<GuardFinding>, String) {
         "-----BEGIN RSA PRIVATE KEY-----",
         "-----BEGIN OPENSSH PRIVATE KEY-----",
         "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN DSA PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
     ];
     for marker in pem_markers {
-        if let Some(start_idx) = sanitized.find(marker) {
+        // Every block, not just the first: each replacement removes its marker.
+        while let Some(start_idx) = sanitized.find(marker) {
             findings.push(GuardFinding {
                 rule_id: "DLP-001-PEM-PRIVATE-KEY".to_string(),
                 category: ThreatCategory::DlpSecretLeak,
@@ -79,72 +86,52 @@ pub fn scan_and_redact_secrets(input: &str) -> (Vec<GuardFinding>, String) {
         }
     }
 
-    // 2. Token prefix patterns (Anthropic, OpenAI, AWS, GitHub, Google, Slack)
-    let token_prefixes: &[(&str, &str, usize, &str)] = &[
-        ("sk-ant-", "DLP-002-ANTHROPIC-KEY", 16, "Anthropic API secret key detected"),
-        ("sk-proj-", "DLP-003-OPENAI-PROJ-KEY", 16, "OpenAI Project API key detected"),
-        ("AKIA", "DLP-004-AWS-ACCESS-KEY", 16, "AWS IAM Access Key ID (AKIA...) detected"),
-        ("AIzaSy", "DLP-005-GCP-API-KEY", 20, "Google Cloud / Gemini API key detected"),
-        ("ghp_", "DLP-006-GITHUB-PAT", 16, "GitHub Personal Access Token detected"),
-        ("github_pat_", "DLP-006-GITHUB-FINE-PAT", 20, "GitHub Fine-Grained PAT detected"),
-        ("xoxb-", "DLP-007-SLACK-BOT-TOKEN", 16, "Slack Bot Token detected"),
-    ];
-
-    for (prefix, rule_id, min_len, desc) in token_prefixes {
-        let mut search_from = 0;
-        while let Some(rel_idx) = input[search_from..].find(prefix) {
-            let start = search_from + rel_idx;
-            let token_str: String = input[start..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
-
-            if token_str.len() >= *min_len {
-                let masked = if token_str.len() > 10 {
-                    format!("{}...{}", &token_str[..7], &token_str[token_str.len() - 3..])
-                } else {
-                    "***".to_string()
-                };
-                findings.push(GuardFinding {
-                    rule_id: (*rule_id).to_string(),
-                    category: ThreatCategory::DlpSecretLeak,
-                    severity: "CRITICAL".to_string(),
-                    description: (*desc).to_string(),
-                    matched_snippet: masked,
-                });
-                sanitized = sanitized.replace(&token_str, "[REDACTED_API_KEY_BY_AGENTTRACE_GUARD]");
+    // 2. Provider tokens with a recognisable format.
+    for rule in token_rules() {
+        let matches: Vec<String> = rule
+            .re
+            .captures_iter(&sanitized)
+            .filter_map(|c| c.get(rule.group.unwrap_or(0)).map(|m| m.as_str().to_string()))
+            .filter(|t| !rule.needs_digit || t.chars().any(|c| c.is_ascii_digit()))
+            .collect();
+        for token in matches {
+            if !sanitized.contains(&token) {
+                continue; // already replaced as part of an earlier occurrence
             }
-            search_from = start + prefix.len();
+            findings.push(GuardFinding {
+                rule_id: rule.id.to_string(),
+                category: ThreatCategory::DlpSecretLeak,
+                severity: "CRITICAL".to_string(),
+                description: rule.description.to_string(),
+                matched_snippet: mask(&token),
+            });
+            sanitized = sanitized.replace(&token, "[REDACTED_API_KEY_BY_AGENTTRACE_GUARD]");
         }
     }
 
-    // 3. High-risk environment variable assignments (`AWS_SECRET_ACCESS_KEY=...`, `AGENTTRACE_TOKEN=...`)
-    let sensitive_env_keys = [
-        "AWS_SECRET_ACCESS_KEY=",
-        "ANTHROPIC_API_KEY=",
-        "OPENAI_API_KEY=",
-        "DATABASE_URL=postgres://",
-        "WORKER_HERMES_KEY=",
-        "AGENTTRACE_TOKEN=",
-        "PRIVATE_KEY=",
-    ];
-    for env_key in sensitive_env_keys {
-        if let Some(idx) = input.find(env_key) {
-            let line_slice: String = input[idx..]
-                .chars()
-                .take_while(|c| *c != '\n' && *c != '\r' && *c != ' ' && *c != '"' && *c != '\'')
-                .collect();
-            if line_slice.len() > env_key.len() + 3 {
-                findings.push(GuardFinding {
-                    rule_id: "DLP-008-ENV-CREDENTIAL-ASSIGNMENT".to_string(),
-                    category: ThreatCategory::DlpSecretLeak,
-                    severity: "HIGH".to_string(),
-                    description: format!("Plaintext credential assignment '{}' detected in payload", env_key.trim_end_matches('=')),
-                    matched_snippet: format!("{}[REDACTED]", env_key),
-                });
-                sanitized = sanitized.replace(&line_slice, &format!("{}[REDACTED_BY_AGENTTRACE_GUARD]", env_key));
-            }
+    // 3. Credential assignments: `DB_PASSWORD=...`, `"api_key": "..."`, `token: ...`.
+    let mut out = String::with_capacity(sanitized.len());
+    let mut last = 0;
+    for caps in assignment_re().captures_iter(&sanitized) {
+        let (Some(name), Some(open), Some(value)) = (caps.get(1), caps.get(3), caps.get(4)) else { continue };
+        let next = sanitized[value.end()..].chars().next();
+        if !looks_like_secret_value(value.as_str(), !open.as_str().is_empty(), next) {
+            continue;
         }
+        findings.push(GuardFinding {
+            rule_id: "DLP-008-CREDENTIAL-ASSIGNMENT".to_string(),
+            category: ThreatCategory::DlpSecretLeak,
+            severity: "HIGH".to_string(),
+            description: format!("Plaintext credential assignment '{}' detected in payload", name.as_str()),
+            matched_snippet: format!("{}=[REDACTED]", name.as_str()),
+        });
+        out.push_str(&sanitized[last..value.start()]);
+        out.push_str("[REDACTED_BY_AGENTTRACE_GUARD]");
+        last = value.end();
+    }
+    if last > 0 {
+        out.push_str(&sanitized[last..]);
+        sanitized = out;
     }
 
     // 4. Credentials embedded in URLs (`scheme://user:password@host`)
@@ -177,6 +164,132 @@ pub fn scan_and_redact_secrets(input: &str) -> (Vec<GuardFinding>, String) {
     }
 
     (findings, sanitized)
+}
+
+/// A secret with a recognisable format. When `group` is set only that capture
+/// group is the secret (e.g. the token after `Bearer `).
+struct TokenRule {
+    id: &'static str,
+    description: &'static str,
+    re: Regex,
+    group: Option<usize>,
+    needs_digit: bool,
+}
+
+/// `(id, pattern, description)`. Order matters: more specific formats first, so
+/// e.g. `sk-ant-...` is reported as Anthropic rather than as a generic `sk-` key.
+const TOKEN_PATTERNS: &[(&str, &str, &str)] = &[
+    ("DLP-002-ANTHROPIC-KEY", r"\bsk-ant-[A-Za-z0-9_\-]{10,}", "Anthropic API key or OAuth token detected"),
+    ("DLP-003-OPENAI-PROJ-KEY", r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{16,}", "OpenAI project, service-account or admin key detected"),
+    ("DLP-003-OPENROUTER-KEY", r"\bsk-or-v1-[A-Za-z0-9]{32,}", "OpenRouter API key detected"),
+    ("DLP-003-SK-KEY", r"\bsk-[A-Za-z0-9]{32,}\b", "OpenAI-style secret key (sk-...) detected"),
+    ("DLP-004-AWS-ACCESS-KEY", r"\b(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AROA|ANPA|ANVA|APKA)[A-Z0-9]{16}\b", "AWS access key ID detected"),
+    ("DLP-005-GCP-API-KEY", r"\bAIza[0-9A-Za-z_\-]{30,}", "Google Cloud / Gemini API key detected"),
+    ("DLP-005-GOOGLE-OAUTH-TOKEN", r"\bya29\.[0-9A-Za-z_\-]{20,}", "Google OAuth access token detected"),
+    ("DLP-006-GITHUB-TOKEN", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}", "GitHub token detected"),
+    ("DLP-006-GITHUB-FINE-PAT", r"\bgithub_pat_[A-Za-z0-9_]{20,}", "GitHub fine-grained PAT detected"),
+    ("DLP-006-GITLAB-TOKEN", r"\bglpat-[A-Za-z0-9_\-]{20,}", "GitLab personal access token detected"),
+    ("DLP-007-SLACK-TOKEN", r"\bxox[abprse]-[A-Za-z0-9\-]{10,}", "Slack token detected"),
+    ("DLP-007-SLACK-WEBHOOK", r"https://hooks\.slack\.com/services/[A-Za-z0-9/_]+", "Slack incoming webhook URL detected"),
+    ("DLP-007-DISCORD-WEBHOOK", r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_\-]+", "Discord webhook URL detected"),
+    ("DLP-010-STRIPE-KEY", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}", "Stripe secret key detected"),
+    ("DLP-010-HUGGINGFACE-TOKEN", r"\bhf_[A-Za-z0-9]{30,}", "Hugging Face token detected"),
+    ("DLP-010-NPM-TOKEN", r"\bnpm_[A-Za-z0-9]{36,}", "npm access token detected"),
+    ("DLP-010-PYPI-TOKEN", r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{40,}", "PyPI upload token detected"),
+    ("DLP-010-SENDGRID-KEY", r"\bSG\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{30,}", "SendGrid API key detected"),
+    ("DLP-010-GROQ-KEY", r"\bgsk_[A-Za-z0-9]{40,}", "Groq API key detected"),
+    ("DLP-010-XAI-KEY", r"\bxai-[A-Za-z0-9]{40,}", "xAI API key detected"),
+    ("DLP-010-PERPLEXITY-KEY", r"\bpplx-[A-Za-z0-9]{40,}", "Perplexity API key detected"),
+    ("DLP-010-REPLICATE-TOKEN", r"\br8_[A-Za-z0-9]{30,}", "Replicate API token detected"),
+    ("DLP-010-DIGITALOCEAN-TOKEN", r"\bdo[por]_v1_[a-f0-9]{64}", "DigitalOcean token detected"),
+    ("DLP-010-SHOPIFY-TOKEN", r"\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}", "Shopify access token detected"),
+    ("DLP-010-DATABRICKS-TOKEN", r"\bdapi[a-f0-9]{32}\b", "Databricks token detected"),
+    ("DLP-010-DOPPLER-TOKEN", r"\bdp\.(?:pt|st|sa|ct|scim|audit)\.[A-Za-z0-9]{40,}", "Doppler token detected"),
+    ("DLP-010-ATLASSIAN-TOKEN", r"\bATATT3[A-Za-z0-9_\-=]{50,}", "Atlassian API token detected"),
+    ("DLP-010-LINEAR-KEY", r"\blin_api_[A-Za-z0-9]{40,}", "Linear API key detected"),
+    ("DLP-010-NOTION-TOKEN", r"\bntn_[A-Za-z0-9]{40,}", "Notion integration token detected"),
+    ("DLP-010-SUPABASE-TOKEN", r"\bsbp_[a-f0-9]{40}\b", "Supabase access token detected"),
+    ("DLP-010-TELEGRAM-BOT-TOKEN", r"\b[0-9]{8,10}:AA[A-Za-z0-9_\-]{33}", "Telegram bot token detected"),
+    ("DLP-011-JWT", r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "JSON Web Token detected"),
+];
+
+fn token_rules() -> &'static [TokenRule] {
+    static RULES: OnceLock<Vec<TokenRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let mut rules: Vec<TokenRule> = TOKEN_PATTERNS
+            .iter()
+            .map(|(id, pattern, description)| TokenRule {
+                id,
+                description,
+                re: Regex::new(pattern).expect("valid DLP pattern"),
+                group: None,
+                needs_digit: false,
+            })
+            .collect();
+        rules.push(TokenRule {
+            id: "DLP-011-AZURE-ACCOUNT-KEY",
+            description: "Azure storage account key detected",
+            re: Regex::new(r"AccountKey=([A-Za-z0-9+/]{40,}={0,2})").expect("valid DLP pattern"),
+            group: Some(1),
+            needs_digit: false,
+        });
+        rules.push(TokenRule {
+            id: "DLP-012-BEARER-TOKEN",
+            description: "Bearer token detected",
+            re: Regex::new(r"(?i)\bbearer\s+([A-Za-z0-9_\-.~+/]{20,}=*)").expect("valid DLP pattern"),
+            group: Some(1),
+            needs_digit: true,
+        });
+        rules
+    })
+}
+
+/// `name = value` / `"name": "value"` where the name says it holds a credential.
+/// Groups: 1 name, 2 separator, 3 opening quote, 4 value.
+fn assignment_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b([a-z0-9_.\-]*(?:password|passwd|pwd|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|auth[_\-]?key|hermes[_\-]?key|credentials?)[a-z0-9_.\-]*)(["']?\s*[:=]\s*)(["']?)([^\s"'`,;&=()\[\]{}<>]{8,})"#,
+        )
+        .expect("valid DLP pattern")
+    })
+}
+
+/// Filters out assignments whose value is code or a placeholder rather than a
+/// credential: `token = getToken()`, `password = config.db.password`,
+/// `API_KEY=${API_KEY}`, `"token": "your-token-here"`.
+fn looks_like_secret_value(value: &str, quoted: bool, next: Option<char>) -> bool {
+    // Calls, and numbers such as `"cache_read_input_tokens": 123456789`.
+    if next == Some('(') || value.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    if value.starts_with('$')
+        || value.starts_with('%')
+        || lower.contains("redacted")
+        || lower.contains("xxxx")
+        || lower.contains("****")
+        || lower.contains("example")
+        || lower.starts_with("your")
+        || lower.contains("placeholder")
+        || lower.starts_with("process.env")
+        || lower.starts_with("os.environ")
+    {
+        return false;
+    }
+    let has_digit = value.chars().any(|c| c.is_ascii_digit());
+    let has_symbol = value.chars().any(|c| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/'));
+    let mixed_case = value.chars().any(|c| c.is_uppercase()) && value.chars().any(|c| c.is_lowercase());
+    has_digit || has_symbol || (quoted && mixed_case)
+}
+
+fn mask(token: &str) -> String {
+    if token.len() > 10 && token.is_ascii() {
+        format!("{}...{}", &token[..7], &token[token.len() - 3..])
+    } else {
+        "***".to_string()
+    }
 }
 
 /// Redacts secrets in `text` in place, recording secret and prompt-injection findings.
@@ -254,6 +367,88 @@ mod tests {
         let (f, s) = scan_and_redact_secrets("refactor the parser module");
         assert!(f.is_empty());
         assert_eq!(s, "refactor the parser module");
+    }
+
+    #[test]
+    fn redacts_common_token_formats() {
+        let b = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+        let samples = [
+            format!("ghp_{b}"),
+            format!("gho_{b}"),
+            format!("ghs_{b}"),
+            format!("sk-svcacct-{b}"),
+            format!("sk-or-v1-{b}"),
+            "ASIAQWERTYUIOPASDFGH".to_string(),
+            format!("xoxp-123456789012-{b}"),
+            format!("glpat-{}", &b[..20]),
+            format!("hf_{b}"),
+            format!("sk_live_{}", &b[..24]),
+            format!("npm_{b}"),
+            format!("gsk_{b}{b}"),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U".to_string(),
+        ];
+        for secret in samples {
+            let (f, s) = scan_and_redact_secrets(&format!("run with {secret} please"));
+            assert!(!f.is_empty(), "not detected: {secret}");
+            assert!(!s.contains(&secret), "not redacted: {secret} -> {s}");
+            assert!(s.starts_with("run with ") && s.ends_with(" please"), "context damaged: {s}");
+        }
+    }
+
+    #[test]
+    fn redacts_credential_assignments_in_code_and_config() {
+        for (input, secret) in [
+            ("DB_PASSWORD=Tr0ub4dor3x", "Tr0ub4dor3x"),
+            (r#"{"api_key": "9f8e7d6c5b4a3f2e1d0c"}"#, "9f8e7d6c5b4a3f2e1d0c"),
+            ("client_secret: 'q8Wm2LkPz7Rt'", "q8Wm2LkPz7Rt"),
+            ("curl https://api.x.io/v1?access_token=ab12cd34ef56&x=1", "ab12cd34ef56"),
+            ("WORKER_HERMES_KEY=hk_77aa88bb99cc", "hk_77aa88bb99cc"),
+            ("AGENTTRACE_TOKEN=local-dev-5f3e2a", "local-dev-5f3e2a"),
+        ] {
+            let (f, s) = scan_and_redact_secrets(input);
+            assert!(!f.is_empty(), "not detected: {input}");
+            assert!(!s.contains(secret), "not redacted: {input} -> {s}");
+        }
+        let (_, s) = scan_and_redact_secrets("curl https://api.x.io/v1?access_token=ab12cd34ef56&x=1");
+        assert!(s.ends_with("&x=1"), "{s}");
+    }
+
+    #[test]
+    fn redacts_bearer_tokens_but_keeps_the_scheme() {
+        let (f, s) = scan_and_redact_secrets("curl -H 'Authorization: Bearer 7d9f0c2b8a1e4f6d3c5b9a7e' https://x");
+        assert_eq!(f.len(), 1);
+        assert!(s.contains("Bearer [REDACTED"), "{s}");
+        assert!(!s.contains("7d9f0c2b8a1e4f6d3c5b9a7e"));
+    }
+
+    #[test]
+    fn redacts_every_pem_block() {
+        let key = "-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----\n";
+        let (f, s) = scan_and_redact_secrets(&format!("{key}and{key}"));
+        assert_eq!(f.len(), 2);
+        assert!(!s.contains("MIIabc"), "{s}");
+    }
+
+    #[test]
+    fn leaves_ordinary_code_alone() {
+        for text in [
+            "let token = get_token();",
+            "password = config.db.password",
+            "API_KEY=${API_KEY}",
+            "export OPENAI_API_KEY=<your key>",
+            "max_tokens: 4096",
+            r#""cache_read_input_tokens": 123456789"#,
+            r#"{"token": "your-token-here"}"#,
+            "Authorization: Bearer $TOKEN",
+            r#"tokenizer = AutoTokenizer.from_pretrained("bert-base")"#,
+            "if token == expected_token { return; }",
+            "pip install scikit-learn; see sk-learn docs",
+            "commit 1aec359 fixed the secret scanner",
+        ] {
+            let (f, s) = scan_and_redact_secrets(text);
+            assert!(f.is_empty(), "false positive on {text:?}: {f:?}");
+            assert_eq!(s, text);
+        }
     }
 
     #[test]

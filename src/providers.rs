@@ -283,8 +283,9 @@ pub(crate) fn scrub_request(provider: Provider, req: &mut Value) -> ScrubResult 
     }
 }
 
-/// Anthropic Messages: `system` and every message's text and `tool_result`
-/// content. Thinking blocks are signed by the API and are left byte-identical.
+/// Anthropic Messages: `system` and every message's text, `tool_use` input,
+/// `tool_result` content and text documents. Thinking blocks are signed by the
+/// API and are left byte-identical.
 fn scrub_anthropic(req: &mut Value) -> ScrubResult {
     let mut findings = Vec::new();
     let mut last_prompt = String::new();
@@ -321,6 +322,19 @@ fn anthropic_blocks(content: &mut Value, findings: &mut Vec<GuardFinding>) -> St
                             texts.push(anthropic_blocks(inner, findings));
                         }
                     }
+                    // Tool calls the model made: their input (shell commands,
+                    // file contents) is resent with the history every turn.
+                    Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
+                        if let Some(input) = block.get_mut("input") {
+                            proxy::scrub_json_strings(input, findings);
+                        }
+                    }
+                    // Plain-text documents attached by the client.
+                    Some("document") if block.pointer("/source/type").and_then(Value::as_str) == Some("text") => {
+                        if let Some(Value::String(data)) = block.pointer_mut("/source/data") {
+                            dlp::scrub_in_place(data, findings);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -330,8 +344,9 @@ fn anthropic_blocks(content: &mut Value, findings: &mut Vec<GuardFinding>) -> St
     }
 }
 
-/// Gemini: `systemInstruction` and `contents[].parts[].text`. Parts that carry
-/// a thought signature are left untouched.
+/// Gemini: `systemInstruction` and each part's `text`, `functionCall.args` and
+/// `functionResponse.response`. Parts that carry a thought signature are left
+/// untouched, including a signed function call's arguments.
 fn scrub_gemini(req: &mut Value) -> ScrubResult {
     let mut findings = Vec::new();
     let mut last_prompt = String::new();
@@ -356,6 +371,16 @@ fn gemini_parts(content: &mut Value, findings: &mut Vec<GuardFinding>) -> String
         if let Some(Value::String(t)) = part.get_mut("text") {
             dlp::scrub_in_place(t, findings);
             texts.push(t.clone());
+        }
+        for key in ["functionCall", "function_call"] {
+            if let Some(args) = part.get_mut(key).and_then(|c| c.get_mut("args")) {
+                proxy::scrub_json_strings(args, findings);
+            }
+        }
+        for key in ["functionResponse", "function_response"] {
+            if let Some(response) = part.get_mut(key).and_then(|r| r.get_mut("response")) {
+                proxy::scrub_json_strings(response, findings);
+            }
         }
     }
     texts.join("\n")
@@ -399,6 +424,16 @@ fn scrub_responses_input(req: &mut Value) -> ScrubResult {
                 if let Some(Value::String(out)) = item.get_mut("output") {
                     dlp::scrub_in_place(out, &mut findings);
                 }
+                // Tool calls the model made: `function_call.arguments` and
+                // `custom_tool_call.input` are strings, `local_shell_call.action` is JSON.
+                for key in ["arguments", "input"] {
+                    if let Some(Value::String(args)) = item.get_mut(key) {
+                        dlp::scrub_in_place(args, &mut findings);
+                    }
+                }
+                if let Some(action) = item.get_mut("action") {
+                    proxy::scrub_json_strings(action, &mut findings);
+                }
             }
         }
         _ => {}
@@ -438,6 +473,64 @@ mod tests {
         // Signed thinking stays byte-identical.
         assert_eq!(req["messages"][0]["content"][0]["thinking"], format!("saw {AWS}"));
         assert!(res.last_prompt.ends_with("fix it"));
+    }
+
+    #[test]
+    fn anthropic_scrubs_tool_use_input_and_text_documents() {
+        let mut req = serde_json::json!({
+            "messages": [
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": format!("export {AWS}"), "signature": "sig" },
+                    { "type": "tool_use", "id": "t1", "name": "bash", "input": { "command": format!("aws --key {AWS} s3 ls"), "opts": [format!("{AWS}")] } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "document", "source": { "type": "text", "media_type": "text/plain", "data": format!("k={AWS}") } },
+                    { "type": "text", "text": "go" }
+                ]}
+            ]
+        });
+        let res = scrub_request(Provider::Anthropic, &mut req);
+        assert_eq!(res.findings.len(), 3);
+        assert!(!req["messages"][0]["content"][1].to_string().contains(AWS));
+        assert!(req["messages"][0]["content"][1]["input"]["command"].as_str().unwrap().starts_with("aws --key [REDACTED"));
+        assert!(!req["messages"][1].to_string().contains(AWS));
+        assert_eq!(req["messages"][0]["content"][0]["thinking"], format!("export {AWS}"));
+    }
+
+    #[test]
+    fn gemini_scrubs_unsigned_function_calls_and_responses() {
+        let mut req = serde_json::json!({
+            "contents": [
+                { "role": "model", "parts": [
+                    { "functionCall": { "name": "sh", "args": { "cmd": format!("use {AWS}") } }, "thoughtSignature": "abc" },
+                    { "functionCall": { "name": "sh", "args": { "cmd": format!("again {AWS}") } } }
+                ]},
+                { "role": "user", "parts": [
+                    { "functionResponse": { "name": "sh", "response": { "out": format!("AWS={AWS}") } } }
+                ]}
+            ]
+        });
+        let res = scrub_request(Provider::Gemini, &mut req);
+        assert_eq!(res.findings.len(), 2);
+        assert!(req["contents"][0]["parts"][0].to_string().contains(AWS), "signed part must stay untouched");
+        assert!(!req["contents"][0]["parts"][1].to_string().contains(AWS));
+        assert!(!req["contents"][1].to_string().contains(AWS));
+    }
+
+    #[test]
+    fn responses_scrubs_tool_call_arguments() {
+        let mut req = serde_json::json!({
+            "input": [
+                { "type": "function_call", "call_id": "c", "name": "sh", "arguments": format!("{{\"cmd\":\"echo {AWS}\"}}") },
+                { "type": "custom_tool_call", "call_id": "d", "name": "patch", "input": format!("{AWS}") },
+                { "type": "local_shell_call", "call_id": "e", "action": { "type": "exec", "command": ["env", format!("K={AWS}")] } }
+            ]
+        });
+        let res = scrub_request(Provider::Copilot, &mut req);
+        assert_eq!(res.findings.len(), 3);
+        assert!(!req.to_string().contains(AWS));
+        let args: Value = serde_json::from_str(req["input"][0]["arguments"].as_str().unwrap()).unwrap();
+        assert!(args["cmd"].as_str().unwrap().starts_with("echo [REDACTED"));
     }
 
     #[test]
