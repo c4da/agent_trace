@@ -4,19 +4,20 @@ use crate::{
     agent_interface::{self, AgentInterfaceState},
     db::Database,
     ledger::{self, NodeIdentity},
+    providers::{self, ProviderGateway},
     proxy::{handle_chat_completions, handle_models, ProxyConfig},
     schema::{self, TraceEvent},
     secrets::{ClusterSecurityConfig, AUTH_COOKIE_NAME},
 };
 use axum::{
-    extract::{Query, Request, State},
+    extract::{DefaultBodyLimit, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
         Html, IntoResponse, Redirect, Response,
     },
-    routing::{delete, get, post},
+    routing::{any, delete, get, post},
     Json, Router,
 };
 use futures_util::stream::Stream;
@@ -25,6 +26,10 @@ use tokio::sync::broadcast;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const CONSOLE_HTML: &str = include_str!("console.html");
+
+/// Request body limit for LLM routes: long agent contexts with images and tool
+/// output easily exceed axum's 2 MB default.
+const MAX_LLM_BODY: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -70,14 +75,25 @@ async fn security_middleware(State(state): State<AppState>, req: Request, next: 
 /// Constructs the Axum router. No CORS layer: the UI is same-origin, and
 /// cross-origin browser access is intentionally denied.
 pub fn create_router(state: AppState, agent_state: AgentInterfaceState) -> Router {
+    let provider_gw = ProviderGateway::from_settings(state.proxy_cfg.clone());
+    create_router_with_providers(state, agent_state, provider_gw)
+}
+
+/// Like [`create_router`], with explicit frontier-provider upstreams.
+pub fn create_router_with_providers(state: AppState, agent_state: AgentInterfaceState, provider_gw: ProviderGateway) -> Router {
     Router::new()
         .route("/", get(serve_dashboard))
         .route("/dashboard", get(serve_dashboard))
         .route("/console", get(serve_console))
         .route("/login", get(login_handler))
-        // OpenAI-compatible proxy
-        .route("/v1/chat/completions", post(handle_chat_completions).with_state(state.proxy_cfg.clone()))
+        // OpenAI-compatible proxy (local / cluster models)
+        .route("/v1/chat/completions", post(handle_chat_completions).layer(DefaultBodyLimit::max(MAX_LLM_BODY)).with_state(state.proxy_cfg.clone()))
         .route("/v1/models", get(handle_models).with_state(state.proxy_cfg.clone()))
+        // Frontier providers (pass-through with the client's own credentials)
+        .route("/v1/messages", post(providers::anthropic).layer(DefaultBodyLimit::max(MAX_LLM_BODY)).with_state(provider_gw.clone()))
+        .route("/v1/messages/count_tokens", post(providers::anthropic).layer(DefaultBodyLimit::max(MAX_LLM_BODY)).with_state(provider_gw.clone()))
+        .route("/v1beta/*rest", any(providers::gemini).layer(DefaultBodyLimit::max(MAX_LLM_BODY)).with_state(provider_gw.clone()))
+        .route("/copilot/*rest", any(providers::copilot).layer(DefaultBodyLimit::max(MAX_LLM_BODY)).with_state(provider_gw))
         // DLP
         .route("/api/v1/dlp/scan", post(dlp_scan_handler))
         // Telemetry & ledger

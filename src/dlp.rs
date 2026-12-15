@@ -179,6 +179,17 @@ pub fn scan_and_redact_secrets(input: &str) -> (Vec<GuardFinding>, String) {
     (findings, sanitized)
 }
 
+/// Redacts secrets in `text` in place, recording secret and prompt-injection findings.
+/// The text is only rewritten when a secret was found.
+pub fn scrub_in_place(text: &mut String, findings: &mut Vec<GuardFinding>) {
+    findings.extend(scan_prompt_injection(text));
+    let (found, clean) = scan_and_redact_secrets(text);
+    if !found.is_empty() {
+        findings.extend(found);
+        *text = clean;
+    }
+}
+
 /// Flags well-known prompt-injection phrases (logged; blocks only in `Block` mode).
 pub fn scan_prompt_injection(prompt: &str) -> Vec<GuardFinding> {
     let mut findings = Vec::new();

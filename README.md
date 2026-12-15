@@ -1,6 +1,6 @@
 # AgentTrace Gateway
 
-A small Rust reverse proxy for local AI agent setups. It sits between your agents or editors and your local models (Ollama, or a worker on your LAN), and does three things:
+A small Rust reverse proxy for AI agent setups. It sits between your agents or editors and your models: local ones (Ollama, or a worker on your LAN) and, optionally, Anthropic, Gemini and GitHub Copilot. It does three things:
 
 1. **OpenAI-compatible proxy** (`/v1/chat/completions`, `/v1/models`). Every message is scrubbed for secrets (API keys, tokens, PEM keys, passwords in URLs) before the request is forwarded and before anything is logged. Requests are routed to the local Ollama or a configured worker node by model name.
 2. **Signed, hash-chained ledger.** Every proxied request and reported event is appended to a SQLite ledger. Each entry is chained with SHA-256 and signed with an Ed25519 node key, so tampering is detectable (`GET /api/v1/ledger/verify`).
@@ -27,7 +27,33 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"auto","messages":[{"role":"user","content":"hello"}]}'
 ```
 
-Or set the client's base URL to `http://127.0.0.1:8080/v1`. If `AGENTTRACE_TOKEN` is set, use it as the client's API key.
+Or set the client's base URL to `http://127.0.0.1:8080/v1`. If `AGENTTRACE_TOKEN` is set, use it as the client's API key. The gateway token is never forwarded to a model.
+
+## Frontier providers (Anthropic, Gemini, GitHub Copilot)
+
+The gateway can also sit in front of paid APIs. Clients keep their own provider credentials. The gateway removes secrets from the request text, strips its own token and control headers, forwards the rest unchanged, streams the reply back, and logs the redacted prompt, reply and token usage. This traffic is reported under `frontier` in `/api/v1/savings`, not as local savings.
+
+| Provider | Point the client at | Forwarded to |
+| --- | --- | --- |
+| Anthropic | `http://127.0.0.1:8080` (`/v1/messages`, `/v1/messages/count_tokens`) | `https://api.anthropic.com` |
+| Gemini | `http://127.0.0.1:8080` (`/v1beta/...`) | `https://generativelanguage.googleapis.com` |
+| GitHub Copilot | `http://127.0.0.1:8080/copilot` (`/copilot/...`) | `https://api.githubcopilot.com` |
+
+Claude Code:
+
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 claude
+# with AGENTTRACE_TOKEN set, also:
+ANTHROPIC_CUSTOM_HEADERS="x-agenttrace-token: <token>"
+```
+
+Gemini works with any client whose API base URL can be changed. Copilot works with clients that can point at a custom Copilot API endpoint and send their own Copilot token. The gateway doesn't obtain Copilot tokens itself.
+
+Notes:
+- When `AGENTTRACE_TOKEN` is set, send it as `x-agenttrace-token`. The client's `x-api-key` / `Authorization` header then carries the provider key, which is forwarded. Any credential header equal to the gateway token is dropped.
+- Signed thinking blocks (Anthropic) and thought-signed parts (Gemini) are never modified, so redaction doesn't break multi-turn reasoning.
+- Gemini API keys passed as `?key=` are forwarded but never logged.
+- Upstreams can be changed with `ANTHROPIC_UPSTREAM_URL`, `GEMINI_UPSTREAM_URL` and `COPILOT_UPSTREAM_URL`. These are operator settings and are never taken from a request.
 
 ## MCP configuration
 
@@ -59,6 +85,7 @@ Tools: `record_project_decision`, `dispatch_cluster_prompt`, `verify_ledger`, `q
 | `WORKER_HERMES_KEY` | none | Bearer token sent to the worker upstream |
 | `AGENTTRACE_TOKEN` | none | Shared secret required on all non-static routes |
 | `AGENTTRACE_REQUIRE_AUTH` | `false` | `true` fails closed if no token is configured |
+| `ANTHROPIC_UPSTREAM_URL` / `GEMINI_UPSTREAM_URL` / `COPILOT_UPSTREAM_URL` | public APIs | Frontier provider upstreams |
 | `AGENTTRACE_DLP_MODE` | `redact` | `redact`, `block` (403 on any finding), or `off`. Header `x-guard-mode: block` forces block per request |
 | `DB_PATH` | `cluster_telemetry.db` | SQLite ledger |
 | `NODE_KEY_PATH` | `.secrets/node_key.pk8` | Ed25519 node signing key |
@@ -82,7 +109,7 @@ Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## HTTP routes
 
-`GET /`, `/dashboard`, `/console`, `/login?token=`; `POST /v1/chat/completions`; `GET /v1/models`; `POST /api/v1/dlp/scan`; `POST|GET /api/v1/events`; `GET /api/v1/summary`, `/savings`, `/ledger/verify`, `/stream` (SSE), `/alerts`; `POST /api/v1/alerts/ack`, `/alerts/reset`; `GET /api/v1/agent/handoff`, `/agent/tools`; `POST /api/v1/agent/action`, `/mcp`, `/delegate/decide`, `/delegate/override`; `GET|POST /api/v1/delegate/config`; `GET /api/v1/delegate/overrides`; `DELETE /api/v1/delegate/override/:rule_id`.
+`GET /`, `/dashboard`, `/console`, `/login?token=`; `POST /v1/chat/completions`; `GET /v1/models`; `POST /v1/messages`, `/v1/messages/count_tokens`; `ANY /v1beta/*`, `/copilot/*`; `POST /api/v1/dlp/scan`; `POST|GET /api/v1/events`; `GET /api/v1/summary`, `/savings`, `/ledger/verify`, `/stream` (SSE), `/alerts`; `POST /api/v1/alerts/ack`, `/alerts/reset`; `GET /api/v1/agent/handoff`, `/agent/tools`; `POST /api/v1/agent/action`, `/mcp`, `/delegate/decide`, `/delegate/override`; `GET|POST /api/v1/delegate/config`; `GET /api/v1/delegate/overrides`; `DELETE /api/v1/delegate/override/:rule_id`.
 
 ## Development
 

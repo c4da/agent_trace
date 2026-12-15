@@ -35,16 +35,19 @@ impl Database {
         })
     }
 
-    /// Token usage of proxied LLM calls (served by local/cluster models), for the savings counter.
+    /// Token usage of proxied LLM calls. Top-level fields count local/cluster
+    /// models only (the savings counter); `frontier` breaks down calls passed
+    /// through to paid providers (Anthropic, Gemini, Copilot).
     pub fn local_token_usage(&self) -> SqliteResult<Value> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row(
+        let mut local = conn.query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(json_extract(action_details, '$.usage.prompt_tokens')), 0),
                     COALESCE(SUM(json_extract(action_details, '$.usage.completion_tokens')), 0),
                     COALESCE(SUM(json_extract(action_details, '$.usage.total_tokens')), 0)
              FROM events
-             WHERE event_type = 'LlmInference' AND security_verdict != 'Blocked'",
+             WHERE event_type = 'LlmInference' AND security_verdict != 'Blocked'
+               AND json_extract(action_details, '$.provider') IS NULL",
             [],
             |r| {
                 Ok(serde_json::json!({
@@ -52,10 +55,39 @@ impl Database {
                     "prompt_tokens": r.get::<_, i64>(1)?,
                     "completion_tokens": r.get::<_, i64>(2)?,
                     "total_tokens": r.get::<_, i64>(3)?,
-                    "note": "Streaming responses do not report usage and are counted as requests only."
+                    "note": "Local streamed replies report usage only if the upstream honors stream_options.include_usage."
                 }))
             },
-        )
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(action_details, '$.provider'), COUNT(*),
+                    COALESCE(SUM(json_extract(action_details, '$.usage.prompt_tokens')), 0),
+                    COALESCE(SUM(json_extract(action_details, '$.usage.completion_tokens')), 0),
+                    COALESCE(SUM(json_extract(action_details, '$.usage.total_tokens')), 0)
+             FROM events
+             WHERE event_type = 'LlmInference' AND security_verdict != 'Blocked'
+               AND json_extract(action_details, '$.provider') IS NOT NULL
+             GROUP BY 1",
+        )?;
+        let mut frontier = serde_json::Map::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                serde_json::json!({
+                    "requests": r.get::<_, i64>(1)?,
+                    "prompt_tokens": r.get::<_, i64>(2)?,
+                    "completion_tokens": r.get::<_, i64>(3)?,
+                    "total_tokens": r.get::<_, i64>(4)?,
+                }),
+            ))
+        })?;
+        for row in rows {
+            let (provider, usage) = row?;
+            frontier.insert(provider, usage);
+        }
+        local["frontier"] = Value::Object(frontier);
+        Ok(local)
     }
 
     /// Fetches the latest event hash or genesis hash if empty.

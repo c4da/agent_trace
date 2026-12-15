@@ -3,23 +3,29 @@
 //! Every request is scrubbed for secrets *before* it is forwarded upstream and
 //! before it is written to the ledger, then routed to a local model via the
 //! delegation engine. Authentication is enforced by the router middleware.
+//! Responses are streamed back unchanged; a copy is parsed afterwards so the
+//! ledger records the (redacted) reply and token usage, streamed or not.
 
 use axum::{
     body::Body,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::Response,
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use crate::{
+    capture::{self, WireFormat},
     db::Database,
     dlp::{self, DlpMode, GuardFinding},
     ledger::NodeIdentity,
     schema::{EventType, SecurityVerdict, TraceEvent},
     secrets::ClusterSecurityConfig,
 };
+
+/// Longest prompt / reply excerpt stored per ledger event.
+pub(crate) const MAX_LOGGED_CHARS: usize = 4000;
 
 #[derive(Clone)]
 pub struct ProxyConfig {
@@ -47,29 +53,20 @@ pub fn scrub_chat_request(req: &mut Value) -> ScrubResult {
     let mut findings = Vec::new();
     let mut last_prompt = String::new();
 
-    let scrub = |text: &str, findings: &mut Vec<GuardFinding>| -> String {
-        findings.extend(dlp::scan_prompt_injection(text));
-        let (f, clean) = dlp::scan_and_redact_secrets(text);
-        findings.extend(f);
-        clean
-    };
-
     if let Some(messages) = req.get_mut("messages").and_then(|m| m.as_array_mut()) {
         for msg in messages.iter_mut() {
             let Some(content) = msg.get_mut("content") else { continue };
             match content {
                 Value::String(s) => {
-                    let clean = scrub(s, &mut findings);
-                    last_prompt = clean.clone();
-                    *s = clean;
+                    dlp::scrub_in_place(s, &mut findings);
+                    last_prompt = s.clone();
                 }
                 Value::Array(parts) => {
                     let mut joined = Vec::new();
                     for part in parts.iter_mut() {
                         if let Some(Value::String(t)) = part.get_mut("text") {
-                            let clean = scrub(t, &mut findings);
-                            joined.push(clean.clone());
-                            *t = clean;
+                            dlp::scrub_in_place(t, &mut findings);
+                            joined.push(t.clone());
                         }
                     }
                     last_prompt = joined.join("\n");
@@ -82,11 +79,52 @@ pub fn scrub_chat_request(req: &mut Value) -> ScrubResult {
     ScrubResult { findings, last_prompt }
 }
 
-fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
-fn record_event(cfg: &ProxyConfig, mut ev: TraceEvent) {
+/// The DLP mode for this request: the gateway default, or `Block` when the
+/// client asks for it with `x-guard-mode: block` (clients can only tighten it).
+pub(crate) fn request_dlp_mode(cfg: &ProxyConfig, headers: &HeaderMap) -> DlpMode {
+    match header_str(headers, "x-guard-mode").as_deref() {
+        Some(m) if m.eq_ignore_ascii_case("hard") || m.eq_ignore_ascii_case("block") => DlpMode::Block,
+        _ => cfg.dlp_mode,
+    }
+}
+
+/// True when `value` of credential header `name` is the gateway's own token.
+/// Such headers authenticate the client to AgentTrace and must never be
+/// forwarded to a model provider.
+pub(crate) fn is_gateway_credential(name: &str, value: &HeaderValue, gateway_token: Option<&str>) -> bool {
+    let Some(token) = gateway_token.map(str::trim).filter(|t| !t.is_empty()) else { return false };
+    if !matches!(name, "authorization" | "x-api-key" | "x-goog-api-key") {
+        return false;
+    }
+    let Ok(raw) = value.to_str() else { return false };
+    let raw = raw.trim();
+    let credential = if name == "authorization" {
+        raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")).unwrap_or(raw).trim()
+    } else {
+        raw
+    };
+    crate::security_hardening::constant_time_eq(credential, token)
+}
+
+/// Authorization to send upstream: the client's own header unless it is the
+/// gateway token; otherwise the worker key, for remote worker upstreams only.
+pub(crate) fn upstream_authorization(headers: &HeaderMap, security: &ClusterSecurityConfig, remote_worker: bool) -> Option<HeaderValue> {
+    if let Some(auth) = headers.get("authorization") {
+        if !is_gateway_credential("authorization", auth, security.auth_token.as_deref()) {
+            return Some(auth.clone());
+        }
+    }
+    match (&security.worker_hermes_key, remote_worker) {
+        (Some(key), true) => HeaderValue::from_str(&format!("Bearer {}", key)).ok(),
+        _ => None,
+    }
+}
+
+pub(crate) fn record_event(cfg: &ProxyConfig, mut ev: TraceEvent) {
     if let Some(ref writer) = cfg.ledger_writer {
         let _ = writer.try_enqueue(ev);
     } else {
@@ -98,7 +136,7 @@ fn record_event(cfg: &ProxyConfig, mut ev: TraceEvent) {
     }
 }
 
-fn new_event(node_id: String, session_id: String, target: String, details: Value, verdict: SecurityVerdict, reasons: Vec<String>, duration_ms: f64) -> TraceEvent {
+pub(crate) fn new_event(node_id: String, session_id: String, target: String, details: Value, verdict: SecurityVerdict, reasons: Vec<String>, duration_ms: f64) -> TraceEvent {
     TraceEvent {
         event_id: uuid::Uuid::new_v4().simple().to_string(),
         node_id,
@@ -119,6 +157,79 @@ fn new_event(node_id: String, session_id: String, target: String, details: Value
     }
 }
 
+/// One proxied LLM call, recorded to the ledger once its response has finished.
+pub(crate) struct LlmCall {
+    pub cfg: Arc<ProxyConfig>,
+    pub wire: WireFormat,
+    /// `Some("anthropic" | "gemini" | "copilot")` for frontier providers; `None` for local/cluster models.
+    pub provider: Option<&'static str>,
+    pub endpoint: Option<String>,
+    pub node_id: String,
+    pub session_id: String,
+    pub target: String,
+    pub requested_model: String,
+    pub model: String,
+    pub prompt: String,
+    pub findings: Vec<GuardFinding>,
+    pub routing: Option<Value>,
+    pub status: u16,
+    pub started: Instant,
+}
+
+impl LlmCall {
+    pub fn verdict(&self) -> SecurityVerdict {
+        if self.findings.is_empty() { SecurityVerdict::Allowed } else { SecurityVerdict::Flagged }
+    }
+
+    pub fn reasons(&self) -> Vec<String> {
+        self.findings.iter().map(|f| format!("[{}] {}", f.rule_id, f.description)).collect()
+    }
+
+    /// Parses the captured response body and writes the ledger event.
+    pub fn finish(self, body: &[u8], is_sse: bool) {
+        let cap = capture::extract(self.wire, body, is_sse);
+        let completion = capture::clip(&dlp::scan_and_redact_secrets(&cap.text).1, MAX_LOGGED_CHARS);
+        let mut details = serde_json::json!({
+            "status": self.status,
+            "model": self.model,
+            "requested_model": self.requested_model,
+            "stream": is_sse,
+            "prompt": capture::clip(&self.prompt, MAX_LOGGED_CHARS),
+            "completion": completion,
+            "usage": cap.usage,
+            "dlp_findings": self.findings,
+        });
+        if let Some(provider) = self.provider {
+            details["provider"] = provider.into();
+            details["usage_raw"] = cap.raw_usage.unwrap_or(Value::Null);
+            if let Some(m) = cap.model {
+                details["response_model"] = m.into();
+            }
+        }
+        if let Some(ref endpoint) = self.endpoint {
+            details["endpoint"] = endpoint.clone().into();
+        }
+        if let Some(ref routing) = self.routing {
+            details["routing"] = routing.clone();
+        }
+        if self.status >= 400 {
+            let raw = String::from_utf8_lossy(body);
+            details["error"] = capture::clip(&dlp::scan_and_redact_secrets(&raw).1, 2000).into();
+        }
+
+        let (verdict, reasons) = (self.verdict(), self.reasons());
+        let duration_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        record_event(&self.cfg, new_event(self.node_id, self.session_id, self.target, details, verdict, reasons, duration_ms));
+    }
+}
+
+pub(crate) fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream"))
+}
+
 pub async fn handle_chat_completions(
     State(cfg): State<Arc<ProxyConfig>>,
     headers: HeaderMap,
@@ -135,14 +246,11 @@ pub async fn handle_chat_completions(
     // 1. DLP: scrub a copy; only forward the original when DLP is explicitly off.
     let original = req_json.clone();
     let scrub = scrub_chat_request(&mut req_json);
-    let mode = match header_str(&headers, "x-guard-mode").as_deref() {
-        Some(m) if m.eq_ignore_ascii_case("hard") || m.eq_ignore_ascii_case("block") => DlpMode::Block,
-        _ => cfg.dlp_mode,
-    };
-    let reasons: Vec<String> = scrub.findings.iter().map(|f| format!("[{}] {}", f.rule_id, f.description)).collect();
+    let mode = request_dlp_mode(&cfg, &headers);
     let node_label = agent_id.clone().unwrap_or_else(|| "proxy".to_string());
 
     if mode == DlpMode::Block && !scrub.findings.is_empty() {
+        let reasons: Vec<String> = scrub.findings.iter().map(|f| format!("[{}] {}", f.rule_id, f.description)).collect();
         record_event(&cfg, new_event(
             node_label,
             session_id,
@@ -183,81 +291,61 @@ pub async fn handle_chat_completions(
     if effective_model != model_name {
         req_json["model"] = Value::String(effective_model.clone());
     }
-
-    // 3. Forward. Client Authorization is passed through; otherwise attach the
-    //    worker key for non-default (remote worker) upstreams.
-    let upstream = format!("{}/v1/chat/completions", upstream_base);
-    let mut req = cfg.client.post(&upstream).header("content-type", "application/json");
-    if let Some(auth) = headers.get("authorization") {
-        req = req.header("authorization", auth);
-    } else if let Some(ref key) = cfg.security.worker_hermes_key {
-        if upstream_base != cfg.upstream_url.trim_end_matches('/') {
-            req = req.header("authorization", format!("Bearer {}", key));
-        }
+    // Ask for token usage on streams too (standard OpenAI option), unless the client chose.
+    if is_stream && req_json.get("stream_options").is_none() {
+        req_json["stream_options"] = serde_json::json!({ "include_usage": true });
     }
 
-    let t0 = std::time::Instant::now();
+    // 3. Forward. The gateway token is never passed on.
+    let upstream = format!("{}/v1/chat/completions", upstream_base);
+    let remote_worker = upstream_base != cfg.upstream_url.trim_end_matches('/');
+    let mut req = cfg.client.post(&upstream).header("content-type", "application/json");
+    if let Some(auth) = upstream_authorization(&headers, &cfg.security, remote_worker) {
+        req = req.header("authorization", auth);
+    }
+
+    let started = Instant::now();
     let forward_body = serde_json::to_vec(&req_json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let upstream_res = req.body(forward_body).send().await.map_err(|e| {
         tracing::warn!("upstream error ({}): {}", upstream, e);
         if e.is_timeout() { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY }
     })?;
     let status = StatusCode::from_u16(upstream_res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let verdict = if scrub.findings.is_empty() { SecurityVerdict::Allowed } else { SecurityVerdict::Flagged };
+    let is_sse = is_event_stream(upstream_res.headers());
+    let content_type = upstream_res.headers().get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(if is_sse { "text/event-stream" } else { "application/json" })
+        .to_string();
 
-    let mut builder = Response::builder().status(status).header("x-routed-model", &effective_model);
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .header("x-routed-model", &effective_model);
     if let Some(ref dec) = routing {
         builder = builder
             .header("x-routed-intent", format!("{:?}", dec.intent))
             .header("x-routed-node", &dec.node_id)
             .header("x-decision-source", format!("{:?}", dec.decision_source));
     }
-    let target = format!("{} [{}]", upstream, effective_model);
 
-    if is_stream {
-        let content_type = upstream_res.headers().get("content-type")
-            .and_then(|v| v.to_str().ok()).unwrap_or("text/event-stream").to_string();
-        record_event(&cfg, new_event(node_id, session_id, target, serde_json::json!({
-            "status": status.as_u16(),
-            "model": effective_model,
-            "requested_model": model_name,
-            "stream": true,
-            "prompt": scrub.last_prompt,
-            "dlp_findings": scrub.findings,
-            "routing": routing,
-        }), verdict, reasons, t0.elapsed().as_secs_f64() * 1000.0));
-        return builder
-            .header("content-type", content_type)
-            .body(Body::from_stream(upstream_res.bytes_stream()))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    let resp_bytes = upstream_res.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let resp_json: Option<Value> = serde_json::from_slice(&resp_bytes).ok();
-    let completion = resp_json.as_ref()
-        .and_then(|j| j.pointer("/choices/0/message/content"))
-        .and_then(|c| c.as_str())
-        .map(|c| dlp::scan_and_redact_secrets(c).1)
-        .unwrap_or_default();
-    let usage = resp_json.as_ref().and_then(|j| j.get("usage")).cloned();
-
-    record_event(&cfg, new_event(node_id, session_id, target, serde_json::json!({
-        "status": status.as_u16(),
-        "model": effective_model,
-        "requested_model": model_name,
-        "stream": false,
-        "prompt": scrub.last_prompt,
-        "completion": completion,
-        "usage": usage,
-        "dlp_findings": scrub.findings,
-        "routing": routing,
-    }), verdict, reasons, duration_ms));
-
-    builder
-        .header("content-type", "application/json")
-        .body(Body::from(resp_bytes))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    let call = LlmCall {
+        cfg: cfg.clone(),
+        wire: WireFormat::OpenAi,
+        provider: None,
+        endpoint: None,
+        node_id,
+        session_id,
+        target: format!("{} [{}]", upstream, effective_model),
+        requested_model: model_name,
+        model: effective_model,
+        prompt: scrub.last_prompt,
+        findings: scrub.findings,
+        routing: routing.as_ref().and_then(|r| serde_json::to_value(r).ok()),
+        status: status.as_u16(),
+        started,
+    };
+    let stream = capture::tee(upstream_res.bytes_stream(), move |bytes| call.finish(&bytes, is_sse));
+    builder.body(Body::from_stream(stream)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// `GET /v1/models` — the virtual `auto` router plus every model in the live registry.
@@ -285,6 +373,7 @@ pub async fn handle_models(State(cfg): State<Arc<ProxyConfig>>) -> axum::Json<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{collections::HashSet, path::PathBuf};
 
     #[test]
     fn scrubs_every_message_not_just_the_last() {
@@ -302,5 +391,41 @@ mod tests {
         assert!(!out.contains("hunter2"));
         assert_eq!(res.findings.len(), 2);
         assert_eq!(res.last_prompt, "hello");
+    }
+
+    fn security(token: Option<&str>, worker_key: Option<&str>) -> ClusterSecurityConfig {
+        ClusterSecurityConfig {
+            require_auth: token.is_some(),
+            auth_token: token.map(str::to_string),
+            upstream_allowlist: HashSet::new(),
+            worker_hermes_key: worker_key.map(str::to_string),
+            key_path: PathBuf::from("unused"),
+        }
+    }
+
+    #[test]
+    fn gateway_token_is_never_forwarded_upstream() {
+        let sec = security(Some("gw-secret"), Some("worker-key"));
+        let mut h = HeaderMap::new();
+        h.insert("authorization", HeaderValue::from_static("Bearer gw-secret"));
+
+        // Remote worker: the gateway token is replaced by the worker key.
+        assert_eq!(upstream_authorization(&h, &sec, true).unwrap(), "Bearer worker-key");
+        // Local upstream: nothing is sent.
+        assert!(upstream_authorization(&h, &sec, false).is_none());
+
+        // A client's own credential is passed through.
+        h.insert("authorization", HeaderValue::from_static("Bearer sk-client"));
+        assert_eq!(upstream_authorization(&h, &sec, false).unwrap(), "Bearer sk-client");
+    }
+
+    #[test]
+    fn gateway_credential_detection() {
+        let tok = Some("gw-secret");
+        assert!(is_gateway_credential("authorization", &HeaderValue::from_static("Bearer gw-secret"), tok));
+        assert!(is_gateway_credential("x-api-key", &HeaderValue::from_static("gw-secret"), tok));
+        assert!(!is_gateway_credential("x-api-key", &HeaderValue::from_static("sk-ant-other"), tok));
+        assert!(!is_gateway_credential("x-api-key", &HeaderValue::from_static("gw-secret"), None));
+        assert!(!is_gateway_credential("x-custom", &HeaderValue::from_static("gw-secret"), tok));
     }
 }

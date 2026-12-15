@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Pass-through proxies for frontier APIs, using the client's own credentials: Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), Gemini (`/v1beta/*`) and GitHub Copilot (`/copilot/*`). Requests are scrubbed for secrets (signed thinking blocks untouched), replies stream back unchanged, and the redacted prompt, reply and token usage are logged. Claude Code works with `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`.
+- `/api/v1/savings` reports frontier usage per provider under `frontier`; top-level counts are local models only.
+- `WORKER_UPSTREAMS` can be set in `.secrets/agenttrace.env`.
+
+### Fixed
+- The gateway token was forwarded to the model upstream when a client authenticated with `Authorization: Bearer <AGENTTRACE_TOKEN>`. Credential headers equal to the gateway token are now never forwarded.
+- Streamed replies are now logged with their (redacted) text and token usage. Local streams request usage via `stream_options.include_usage` unless the client set `stream_options`.
+- Request bodies up to 64 MB are accepted on LLM routes (was 2 MB).
+
 ## [2.0.0] - 2026-11-06 — slim core
 
 The project was cut from roughly 34k lines to a focused core: an OpenAI-compatible scrubbing proxy, a signed hash-chained ledger, a 17-tool MCP server, and two UI pages (`/console`, `/dashboard`).

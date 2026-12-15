@@ -2,9 +2,10 @@ use agent_trace_gw::{
     agent_interface::AgentInterfaceState,
     db::Database,
     delegation_engine::{AgentDelegationEngine, RouteOverrideStore},
-    handlers::{create_router, AppState},
+    handlers::{create_router, create_router_with_providers, AppState},
     ledger::NodeIdentity,
     dlp::DlpMode,
+    providers::ProviderGateway,
     proxy::ProxyConfig,
     registry::ClusterModelRegistry,
     schema::{EventType, SecurityVerdict, TraceEvent},
@@ -22,6 +23,11 @@ use tower::ServiceExt;
 
 /// Creates a fully configured in-memory/temp test instance of the AgentTrace Gateway Axum router.
 fn create_test_app(auth_token: Option<String>, loopback_only: bool) -> (axum::Router, Database, tempfile::TempDir) {
+    create_test_app_with(auth_token, loopback_only, None)
+}
+
+/// Same, with every frontier provider pointed at `provider_upstream` (a mock server).
+fn create_test_app_with(auth_token: Option<String>, loopback_only: bool, provider_upstream: Option<&str>) -> (axum::Router, Database, tempfile::TempDir) {
     let tmp_dir = tempfile::tempdir().expect("failed to create tempdir");
     let db_path = tmp_dir.path().join("test_http_telemetry.db");
     let db = Database::new(db_path.to_str().expect("valid path")).expect("failed to init db");
@@ -96,7 +102,10 @@ fn create_test_app(auth_token: Option<String>, loopback_only: bool) -> (axum::Ro
         delegation_engine,
     };
 
-    let router = create_router(state, agent_state);
+    let router = match provider_upstream {
+        Some(base) => create_router_with_providers(state, agent_state, ProviderGateway::with_upstreams(proxy_cfg, base, base, base)),
+        None => create_router(state, agent_state),
+    };
     (router, db, tmp_dir)
 }
 
@@ -232,6 +241,145 @@ async fn ingest_event_redacts_and_ledger_verifies() {
 
     let res = app.oneshot(req("/api/v1/ledger/verify", "localhost")).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// What a mock provider received.
+type Seen = Arc<std::sync::Mutex<Vec<(String, axum::http::HeaderMap, Value)>>>;
+
+/// Starts a mock provider on a free port. Every POST is recorded and answered
+/// with `reply` using `content_type`.
+async fn mock_provider(content_type: &'static str, reply: &'static str) -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let s = seen.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+        let s = s.clone();
+        async move {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            s.lock().unwrap().push((uri.to_string(), headers, v));
+            ([(header::CONTENT_TYPE, content_type)], reply)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{}", addr), seen)
+}
+
+async fn wait_for_event(db: &Database, node_id: &str) -> Value {
+    for _ in 0..100 {
+        if let Some(e) = db.get_recent_events_filtered(10, Some(node_id), None).unwrap().into_iter().next() {
+            return e;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    panic!("no ledger event for {node_id}");
+}
+
+const ANTHROPIC_SSE: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+    "event: content_block_delta\n",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done.\"}}\n\n",
+    "event: message_delta\n",
+    "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+);
+
+#[tokio::test]
+async fn anthropic_passthrough_scrubs_strips_gateway_token_and_logs_usage() {
+    let (upstream, seen) = mock_provider("text/event-stream", ANTHROPIC_SSE).await;
+    let (app, db, _tmp) = create_test_app_with(Some("s3cret".into()), true, Some(&upstream));
+
+    let body = json!({
+        "model": "claude-test",
+        "stream": true,
+        "messages": [{ "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "t1", "content": "AWS_SECRET_ACCESS_KEY=abcd1234efgh5678" },
+            { "type": "text", "text": "deploy it" }
+        ]}]
+    });
+    let r = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header(header::HOST, "localhost:8080")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-agenttrace-token", "s3cret")
+        .header("x-api-key", "sk-ant-client-own-key-123456")
+        .header("anthropic-version", "2023-06-01")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(r).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers()[header::CONTENT_TYPE].to_str().unwrap().contains("text/event-stream"));
+    let streamed = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(streamed, ANTHROPIC_SSE.as_bytes(), "reply must pass through unchanged");
+
+    let (uri, headers, sent) = seen.lock().unwrap().pop().expect("upstream not called");
+    assert_eq!(uri, "/v1/messages");
+    assert_eq!(headers["x-api-key"], "sk-ant-client-own-key-123456");
+    assert_eq!(headers["anthropic-version"], "2023-06-01");
+    assert!(headers.get("x-agenttrace-token").is_none(), "gateway token leaked upstream");
+    assert!(!sent.to_string().contains("abcd1234efgh5678"), "secret forwarded: {sent}");
+    assert!(sent.to_string().contains("deploy it"));
+
+    let ev = wait_for_event(&db, "ANTHROPIC").await;
+    let d = &ev["action_details"];
+    assert_eq!(d["provider"], "anthropic");
+    assert_eq!(d["completion"], "Done.");
+    assert_eq!(d["usage"]["prompt_tokens"], 12);
+    assert_eq!(d["usage"]["completion_tokens"], 5);
+    assert_eq!(ev["security_verdict"], "Flagged");
+
+    // Frontier traffic is reported separately, not as local savings.
+    let r = Request::builder().uri("/api/v1/savings").header(header::HOST, "localhost").header("x-agenttrace-token", "s3cret").body(Body::empty()).unwrap();
+    let v: Value = serde_json::from_slice(&app.oneshot(r).await.unwrap().into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v["requests"], 0);
+    assert_eq!(v["frontier"]["anthropic"]["requests"], 1);
+    assert_eq!(v["frontier"]["anthropic"]["total_tokens"], 17);
+}
+
+#[tokio::test]
+async fn copilot_and_gemini_routes_forward_paths_and_never_the_gateway_bearer() {
+    let reply = r#"{"model":"gpt-x","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}"#;
+    let (upstream, seen) = mock_provider("application/json", reply).await;
+    let (app, db, _tmp) = create_test_app_with(Some("s3cret".into()), true, Some(&upstream));
+
+    // Copilot: gateway token sent as Bearer must not reach the provider.
+    let r = Request::builder()
+        .method("POST")
+        .uri("/copilot/chat/completions")
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer s3cret")
+        .header("copilot-integration-id", "vscode-chat")
+        .body(Body::from(json!({ "model": "gpt-x", "messages": [{ "role": "user", "content": "hi" }] }).to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(r).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.into_body().collect().await.unwrap().to_bytes(), reply.as_bytes());
+    let (uri, headers, _) = seen.lock().unwrap().pop().unwrap();
+    assert_eq!(uri, "/chat/completions");
+    assert!(headers.get(header::AUTHORIZATION).is_none(), "gateway bearer leaked upstream");
+    assert_eq!(headers["copilot-integration-id"], "vscode-chat");
+    let ev = wait_for_event(&db, "COPILOT").await;
+    assert_eq!(ev["action_details"]["usage"]["total_tokens"], 4);
+
+    // Gemini: path and query (API key) are forwarded as-is; the query is not logged.
+    let r = Request::builder()
+        .method("POST")
+        .uri("/v1beta/models/gemini-test:generateContent?key=AIzaSyClientOwnKey1234567890")
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-agenttrace-token", "s3cret")
+        .body(Body::from(json!({ "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }] }).to_string()))
+        .unwrap();
+    let res = app.oneshot(r).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = res.into_body().collect().await.unwrap();
+    let (uri, _, _) = seen.lock().unwrap().pop().unwrap();
+    assert_eq!(uri, "/v1beta/models/gemini-test:generateContent?key=AIzaSyClientOwnKey1234567890");
+    let ev = wait_for_event(&db, "GEMINI").await;
+    assert_eq!(ev["action_details"]["model"], "gemini-test");
+    assert!(!ev.to_string().contains("AIzaSyClientOwnKey"), "API key logged: {ev}");
 }
 
 #[tokio::test]
